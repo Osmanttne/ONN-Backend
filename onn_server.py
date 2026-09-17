@@ -17,6 +17,9 @@ It is THE single process that owns the laser/DMD/SLM/camera. Everything else
     POST /calibrate  {"target_peak": 200, "n": 20, "warmup": 6, "write_yaml": true}
                      -> sweeps exposure, finds the ROI from the ON/OFF diff map,
                         verifies contrast, optionally writes both back to the yaml
+    POST /timing_burst {"device": "laser|dmd|slm|both", ...}
+                     -> server-side continuous camera burst around exactly one
+                        hardware command; returns compact previews + timestamps
 
 Optional auth: set the ONN_TOKEN environment variable before starting, and every
 request must then carry the header  X-ONN-Token: <value>.  Unset = open (default).
@@ -31,6 +34,7 @@ import os
 import re
 import sys
 import time
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -77,9 +81,12 @@ def shutdown_bench(laser, dmd, slm, camera, use_laser=True):
     """Release everything. Each step is independent: a dead device must never
     prevent the others from being freed (that cascade orphans the DMD)."""
     print("\nshutting bench down safely...")
+    # Emission is always turned off, including under --no-laser: that flag only
+    # means "do not turn it on at startup", and POST /laser can enable emission
+    # at any point afterwards. Shutting down while still emitting is never right.
     for label, action in (("dmd free",  lambda: dmd.free()),
                           ("slm blank", lambda: slm.blank()),
-                          ("laser off", lambda: laser.emission_off() if use_laser else None),
+                          ("laser off", lambda: laser.emission_off()),
                           ("camera disconnect", lambda: camera.disconnect()),
                           ("slm disconnect",    lambda: slm.disconnect()),
                           ("dmd disconnect",    lambda: dmd.disconnect()),
@@ -370,6 +377,199 @@ def calibrate(onn, dmd, camera, profile, target_peak=200.0, n=20, warmup=6,
     return report
 
 
+# ---------------------------------------------------- continuous timing burst
+TIMING_BURST_VERSION = 1
+
+
+def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
+                      wrap=True, macropixel=None):
+    """Write one numerical phase mask without involving the HTTP handler."""
+    if phase is None:
+        return None
+    w = np.asarray(phase, dtype=np.float64)
+    kw = {"vmin": vmin, "vmax": vmax, "wrap": wrap}
+    if macropixel is not None:
+        kw["macropixel"] = macropixel
+    H, W = slm.resolution[1], slm.resolution[0]
+    image = to_slm_phase(w, (H, W), **kw)
+    slm.write(image)
+    return {
+        "input_shape": list(w.shape),
+        "phase_min": int(image.min()),
+        "phase_max": int(image.max()),
+    }
+
+
+def _timing_project_dmd(dmd, value):
+    if value is None:
+        return None
+    x = np.asarray(value, dtype=np.uint8)
+    if x.ndim != 2:
+        raise ValueError(f"timing DMD state must be 2-D; got {x.shape}")
+    if not np.all((x == 0) | (x == 1)):
+        raise ValueError("timing DMD state must contain only 0 and 1")
+    shown = dmd.project_input(x)
+    return {"input_shape": list(x.shape), "shown_shape": list(np.asarray(shown).shape)}
+
+
+def _timing_frame_summary(frame, *, preview_grid, feature_grid, feature_roi):
+    f = np.asarray(frame, dtype=np.float64)
+    preview = pool_to_grid(f, tuple(preview_grid), None)
+    feature = pool_to_grid(f, tuple(feature_grid), feature_roi)
+    return {
+        "preview": preview.tolist(),
+        "feature": feature.tolist(),
+        "mean": float(f.mean()),
+        "std": float(f.std()),
+        "min": float(f.min()),
+        "max": float(f.max()),
+    }
+
+
+def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
+    """Acquire a true server-side camera burst around one hardware command.
+
+    No dark frame is subtracted. No full camera frame crosses the network. The
+    camera is grabbed repeatedly inside one server request, so Cloudflare/JSON
+    latency cannot be mistaken for hardware latency. The returned frame index is
+    therefore the camera-queue delay observed by the physical server.
+    """
+    device = str(request.get("device", "")).lower().strip()
+    if device not in {"laser", "dmd", "slm", "both"}:
+        raise ValueError("device must be laser, dmd, slm, or both")
+
+    pre_frames = max(2, int(request.get("pre_frames", 4)))
+    post_frames = max(3, int(request.get("post_frames", 10)))
+    prime_frames = max(0, int(request.get("prime_frames", 4)))
+    preview_grid = tuple(int(v) for v in request.get("preview_grid", [45, 80]))
+    feature_grid = tuple(int(v) for v in request.get("feature_grid", [16, 32]))
+    feature_roi = request.get("feature_roi", None)
+    if feature_roi is None:
+        feature_roi = list(onn.detector_roi) if onn.detector_roi else None
+    if feature_roi is not None:
+        feature_roi = tuple(int(v) for v in feature_roi)
+
+    laser_power_mw = request.get("laser_power_mw", None)
+    if laser_power_mw is not None:
+        laser.set_power_mw(float(laser_power_mw))
+
+    # Establish baseline before the continuous burst.
+    if request.get("laser_before") is True:
+        laser.emission_on()
+    elif request.get("laser_before") is False:
+        laser.emission_off()
+    dmd_before_info = _timing_project_dmd(dmd, request.get("dmd_before"))
+    slm_before_info = _timing_write_slm(
+        slm,
+        request.get("slm_before"),
+        vmin=float(request.get("slm_vmin", 0.0)),
+        vmax=float(request.get("slm_vmax", 2 * np.pi)),
+        wrap=bool(request.get("slm_wrap", True)),
+        macropixel=request.get("slm_macropixel", None),
+    )
+    baseline_wait_s = max(0.0, float(request.get("baseline_wait_s", 0.0)))
+    if baseline_wait_s:
+        time.sleep(baseline_wait_s)
+
+    # Drain old camera buffers locally. These frames are intentionally omitted.
+    for _ in range(prime_frames):
+        camera.grab()
+
+    records = []
+    frame_times = []
+    start = time.perf_counter()
+    for index in range(pre_frames):
+        f0 = time.perf_counter()
+        frame = camera.grab()
+        f1 = time.perf_counter()
+        rec = _timing_frame_summary(
+            frame,
+            preview_grid=preview_grid,
+            feature_grid=feature_grid,
+            feature_roi=feature_roi,
+        )
+        rec.update({"phase": "pre", "index": index, "grab_start": f0,
+                    "grab_end": f1, "grab_seconds": f1 - f0})
+        records.append(rec)
+        frame_times.append(f1)
+
+    command_start = time.perf_counter()
+    command_info = {}
+    if device == "laser":
+        if request.get("laser_after") is True:
+            laser.emission_on()
+        elif request.get("laser_after") is False:
+            laser.emission_off()
+        else:
+            raise ValueError("laser timing requires laser_after")
+        command_info["laser"] = laser.status()
+    elif device == "dmd":
+        command_info["dmd"] = _timing_project_dmd(dmd, request.get("dmd_after"))
+    elif device == "slm":
+        command_info["slm"] = _timing_write_slm(
+            slm,
+            request.get("slm_after"),
+            vmin=float(request.get("slm_vmin", 0.0)),
+            vmax=float(request.get("slm_vmax", 2 * np.pi)),
+            wrap=bool(request.get("slm_wrap", True)),
+            macropixel=request.get("slm_macropixel", None),
+        )
+    else:  # both
+        command_info["dmd"] = _timing_project_dmd(dmd, request.get("dmd_after"))
+        command_info["slm"] = _timing_write_slm(
+            slm,
+            request.get("slm_after"),
+            vmin=float(request.get("slm_vmin", 0.0)),
+            vmax=float(request.get("slm_vmax", 2 * np.pi)),
+            wrap=bool(request.get("slm_wrap", True)),
+            macropixel=request.get("slm_macropixel", None),
+        )
+    command_end = time.perf_counter()
+
+    for index in range(post_frames):
+        f0 = time.perf_counter()
+        frame = camera.grab()
+        f1 = time.perf_counter()
+        rec = _timing_frame_summary(
+            frame,
+            preview_grid=preview_grid,
+            feature_grid=feature_grid,
+            feature_roi=feature_roi,
+        )
+        rec.update({"phase": "post", "index": index, "grab_start": f0,
+                    "grab_end": f1, "grab_seconds": f1 - f0})
+        records.append(rec)
+        frame_times.append(f1)
+
+    # Relative timestamps are easier to interpret than machine perf_counter values.
+    for rec in records:
+        rec["seconds_from_command_start"] = float(rec.pop("grab_end") - command_start)
+        rec["seconds_from_command_end"] = float(
+            rec["seconds_from_command_start"] - (command_end - command_start)
+        )
+        rec.pop("grab_start", None)
+
+    if request.get("laser_off_after", False):
+        laser.emission_off()
+
+    return {
+        "ok": True,
+        "timing_burst_version": TIMING_BURST_VERSION,
+        "device": device,
+        "pre_frames": pre_frames,
+        "post_frames": post_frames,
+        "prime_frames": prime_frames,
+        "preview_grid": list(preview_grid),
+        "feature_grid": list(feature_grid),
+        "feature_roi": list(feature_roi) if feature_roi is not None else None,
+        "command_seconds": float(command_end - command_start),
+        "burst_seconds": float(time.perf_counter() - start),
+        "command_info": command_info,
+        "baseline_info": {"dmd": dmd_before_info, "slm": slm_before_info},
+        "records": records,
+    }
+
+
 # ------------------------------------------------------------------- server
 def main():
     use_laser = "--no-laser" not in sys.argv
@@ -377,6 +577,7 @@ def main():
     print("connecting bench...")
     laser, dmd, slm, camera = build_bench(profile, use_laser)
     onn = ONNForward.from_profile(dmd, camera, profile)
+    bench_lock = threading.RLock()
     if TOKEN:
         print("  auth: ON (X-ONN-Token header required)")
 
@@ -403,7 +604,8 @@ def main():
                     "detector_grid": list(onn.detector_grid),
                     "settle_s": onn.settle_s,
                     "frames_per_input": onn.frames_per_input,
-                    "exposure_us": get_exposure_us(camera)}
+                    "exposure_us": get_exposure_us(camera),
+                    "timing_burst_version": TIMING_BURST_VERSION}
 
         def do_GET(self):
             if not self._authed():
@@ -437,9 +639,13 @@ def main():
                     self._send(out)
 
                 elif self.path == "/slm":
+                    # verify=True reads the SLM monitor back and compares it to the
+                    # frame that was sent. The SDK's return codes cannot tell you
+                    # whether a pattern physically reached the panel; this can.
+                    verify = bool(req.get("verify", False))
                     if req.get("blank"):
                         slm.blank()
-                        self._send({"ok": True, "blank": True})
+                        out = {"ok": True, "blank": True}
                     else:
                         w = np.asarray(req["phase"], dtype=np.float64)
                         kw = {k: req[k] for k in ("vmin", "vmax", "wrap", "macropixel")
@@ -447,8 +653,12 @@ def main():
                         H, W = slm.resolution[1], slm.resolution[0]
                         img = to_slm_phase(w, (H, W), **kw)
                         slm.write(img)
-                        self._send({"ok": True, "input_shape": list(w.shape),
-                                    "phase_min": int(img.min()), "phase_max": int(img.max())})
+                        out = {"ok": True, "input_shape": list(w.shape),
+                               "phase_min": int(img.min()), "phase_max": int(img.max())}
+                    if verify:
+                        out["verify"] = slm.verify_last_write()
+                        out["window"] = slm.window_health()
+                    self._send(out)
 
                 elif self.path == "/laser":
                     if "power_mw" in req:
@@ -458,6 +668,12 @@ def main():
                     if req.get("emission") is False:
                         laser.emission_off()
                     self._send(laser.status())
+
+                elif self.path == "/timing_burst":
+                    with bench_lock:
+                        self._send(continuous_timing_burst(
+                            onn, laser, dmd, slm, camera, req
+                        ))
 
                 elif self.path == "/metrics":
                     self._send(contrast_metric(onn, n=int(req.get("n", 20)),
