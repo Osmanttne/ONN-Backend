@@ -84,23 +84,45 @@ def batch_to_dmd(T, dmd_shape: tuple[int, int], **kw) -> np.ndarray:
 
 def to_slm_phase(t, slm_shape: tuple[int, int], vmin: float | None = None,
                  vmax: float | None = None, levels: int = 256,
-                 macropixel: int | str = "auto", wrap: bool = False) -> np.ndarray:
+                 macropixel: int | str = "auto", wrap: bool = False,
+                 tile: bool | str = "auto") -> np.ndarray:
     """Map one tensor/array (h, w) of real values to an SLM phase image.
 
     Linear map [vmin, vmax] -> [0, levels-1] (defaults: data min/max), clipped.
-    wrap=True instead applies modulo (for data already in phase units where
-    2*pi wrapping is meaningful). Result is upscaled to slm_shape as centered
-    macropixels, dtype uint8.
+
+    wrap=True maps the same range but wraps instead of clipping:
+    ((a - vmin) mod span) / span -> [0, levels-1]. Use it for true phase, where
+    a value beyond vmax means another turn around the circle rather than an
+    over-range error — a lens or a steep ramp needs this, because clipping would
+    flatten everything past one wave.
+
+    NOTE: wrap used to be `a mod levels`, which ignored vmin/vmax entirely. For
+    radian-valued phase that collapsed the whole range into the bottom few grey
+    levels: a pi step became grey level 3 instead of 128, i.e. about 1% of a
+    wave of modulation, which reads as "the SLM does nothing".
+
+    tile controls what happens when the pattern is smaller than the panel:
+      "auto" (default) tiles a pattern that already spans the full width but is
+             shorter than the panel, and centres anything else. A full-width
+             row (or a few rows) is how callers send a column-invariant phase
+             cheaply -- a full frame is ~16 MB of JSON -- and centring one lights
+             a single row in 1152, 0.04% of the panel, which again reads as "the
+             SLM does nothing". Weight matrices are not full width (a 4x4 at
+             macropixel 288 is 1152 of 1920 columns), so they still centre.
+      True   repeats the pattern over the whole panel.
+      False  always centres (the original behaviour).
+
+    Result is dtype uint8, shape slm_shape.
     """
     a = _squeeze_2d(_to_numpy(t)).astype(np.float64)
-    if wrap:
-        g = np.mod(a, levels).astype(np.uint8)
+    lo = a.min() if vmin is None else float(vmin)
+    hi = a.max() if vmax is None else float(vmax)
+    span = hi - lo
+    if span > 0:
+        norm = np.mod(a - lo, span) / span if wrap else (a - lo) / span
     else:
-        lo = a.min() if vmin is None else float(vmin)
-        hi = a.max() if vmax is None else float(vmax)
-        span = hi - lo
-        norm = (a - lo) / span if span > 0 else np.zeros_like(a)
-        g = np.clip(np.round(norm * (levels - 1)), 0, levels - 1).astype(np.uint8)
+        norm = np.zeros_like(a)
+    g = np.clip(np.round(norm * (levels - 1)), 0, levels - 1).astype(np.uint8)
 
     H, W = slm_shape
     h, w = g.shape
@@ -108,6 +130,16 @@ def to_slm_phase(t, slm_shape: tuple[int, int], vmin: float | None = None,
     if h * m > H or w * m > W:
         raise ValueError(f"input {g.shape} at macropixel={m} exceeds SLM {slm_shape}")
     big = np.kron(g, np.ones((m, m), dtype=np.uint8))
+
+    if tile == "auto":
+        do_tile = big.shape[1] == W and big.shape[0] < H
+    else:
+        do_tile = bool(tile)
+    if do_tile:
+        reps_y = -(-H // big.shape[0])          # ceil division
+        reps_x = -(-W // big.shape[1])
+        return np.ascontiguousarray(np.tile(big, (reps_y, reps_x))[:H, :W])
+
     frame = np.zeros((H, W), dtype=np.uint8)
     oy, ox = (H - h * m) // 2, (W - w * m) // 2
     frame[oy:oy + h * m, ox:ox + w * m] = big

@@ -382,12 +382,12 @@ TIMING_BURST_VERSION = 1
 
 
 def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
-                      wrap=True, macropixel=None):
+                      wrap=True, macropixel=None, tile="auto"):
     """Write one numerical phase mask without involving the HTTP handler."""
     if phase is None:
         return None
     w = np.asarray(phase, dtype=np.float64)
-    kw = {"vmin": vmin, "vmax": vmax, "wrap": wrap}
+    kw = {"vmin": vmin, "vmax": vmax, "wrap": wrap, "tile": tile}
     if macropixel is not None:
         kw["macropixel"] = macropixel
     H, W = slm.resolution[1], slm.resolution[0]
@@ -648,7 +648,7 @@ def main():
                         out = {"ok": True, "blank": True}
                     else:
                         w = np.asarray(req["phase"], dtype=np.float64)
-                        kw = {k: req[k] for k in ("vmin", "vmax", "wrap", "macropixel")
+                        kw = {k: req[k] for k in ("vmin", "vmax", "wrap", "macropixel", "tile")
                               if req.get(k) is not None}
                         H, W = slm.resolution[1], slm.resolution[0]
                         img = to_slm_phase(w, (H, W), **kw)
