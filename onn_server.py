@@ -47,7 +47,13 @@ PORT = 8765
 PROFILE_PATH = "config/onn_nico.yaml"
 TOKEN = os.environ.get("ONN_TOKEN")            # None = auth disabled
 
-EXPOSURE_MIN_US, EXPOSURE_MAX_US = 20.0, 30000.0
+# The SLM refreshes at ~31 Hz (32.3 ms). Liquid crystal does not hold phase
+# steady inside a frame, so an exposure much shorter than one SLM period
+# samples a random point in the LC cycle and diffraction efficiency scatters
+# frame to frame. Integrating over whole SLM frames averages that out, so the
+# cap has to be well above 32.3 ms.
+EXPOSURE_MIN_US, EXPOSURE_MAX_US = 20.0, 200000.0
+SLM_FRAME_US = 1e6 / 31.0
 
 
 # --------------------------------------------------------------- bench setup
@@ -111,20 +117,73 @@ def get_exposure_us(camera):
     return float("nan")
 
 
+def _unlock_frame_rate(cam):
+    """Make AcquisitionFrameRate writable on a Grasshopper3.
+
+    Out of the box AcquisitionFrameRateAuto is Continuous, which makes
+    AcquisitionFrameRate read-only and silently caps ExposureTime at one frame
+    period (23.0 ms at 43 fps). That is below one SLM frame, so long exposures
+    are impossible until this is turned off. Note the node is
+    AcquisitionFrameRateAuto here; AcquisitionFrameRateEnable does not exist on
+    this model.
+    """
+    try:
+        import PySpin
+    except Exception:
+        return False
+    ok = False
+    nm = cam.GetNodeMap()
+    for name in ("AcquisitionFrameRateAuto", "pgrExposureCompensationAuto"):
+        try:
+            node = PySpin.CEnumerationPtr(nm.GetNode(name))
+            if node and PySpin.IsAvailable(node) and PySpin.IsWritable(node):
+                entry = node.GetEntryByName("Off")
+                if entry:
+                    node.SetIntValue(entry.GetValue())
+                    ok = True
+        except Exception:
+            pass
+    return ok
+
+
 def set_exposure_us(camera, us):
-    """Live exposure change — no server restart. Returns True if it took."""
+    """Live exposure change — no server restart. Returns True if it took.
+
+    Exposure can never exceed the frame period, so the frame rate has to come
+    down before a long exposure will be accepted. Anything at or beyond one SLM
+    frame (32.3 ms) needs this, and SLM measurements need whole SLM frames or
+    liquid-crystal flicker aliases into the result.
+    """
     us = float(np.clip(us, EXPOSURE_MIN_US, EXPOSURE_MAX_US))
     if hasattr(camera, "set_exposure_us"):
         camera.set_exposure_us(us)
         return True
     cam = getattr(camera, "_cam", None)
-    if cam is not None:
+    if cam is None:
+        return False
+
+    try:
+        if us > float(cam.ExposureTime.GetMax()):
+            _unlock_frame_rate(cam)
+            needed_fps = 1e6 / (us * 1.05)
+            try:
+                lo = float(cam.AcquisitionFrameRate.GetMin())
+                hi = float(cam.AcquisitionFrameRate.GetMax())
+                cam.AcquisitionFrameRate.SetValue(min(hi, max(lo, needed_fps)))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    try:
+        cam.ExposureTime.SetValue(us)
+        return True
+    except Exception:
         try:
-            cam.ExposureTime.SetValue(us)
+            cam.ExposureTime.SetValue(float(cam.ExposureTime.GetMax()))
             return True
         except Exception:
             return False
-    return False
 
 
 # ------------------------------------------------------------ measurements
@@ -382,8 +441,14 @@ TIMING_BURST_VERSION = 1
 
 
 def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
-                      wrap=True, macropixel=None, tile="auto"):
-    """Write one numerical phase mask without involving the HTTP handler."""
+                      wrap=True, macropixel=None, tile="auto", repeats=1):
+    """Write one numerical phase mask without involving the HTTP handler.
+
+    repeats>1 re-sends the same image back to back. Liquid crystal settles
+    faster when the frame is refreshed a few times, and a single write here was
+    the reason server-side SLM sweeps never got the same reset the client-side
+    7-write path uses.
+    """
     if phase is None:
         return None
     w = np.asarray(phase, dtype=np.float64)
@@ -392,11 +457,14 @@ def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
         kw["macropixel"] = macropixel
     H, W = slm.resolution[1], slm.resolution[0]
     image = to_slm_phase(w, (H, W), **kw)
-    slm.write(image)
+    n = max(1, int(repeats))
+    for _ in range(n):
+        slm.write(image)
     return {
         "input_shape": list(w.shape),
         "phase_min": int(image.min()),
         "phase_max": int(image.max()),
+        "repeats": n,
     }
 
 
@@ -466,6 +534,7 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
         vmax=float(request.get("slm_vmax", 2 * np.pi)),
         wrap=bool(request.get("slm_wrap", True)),
         macropixel=request.get("slm_macropixel", None),
+        repeats=int(request.get("slm_repeats", 1)),
     )
     baseline_wait_s = max(0.0, float(request.get("baseline_wait_s", 0.0)))
     if baseline_wait_s:
@@ -513,6 +582,7 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
             vmax=float(request.get("slm_vmax", 2 * np.pi)),
             wrap=bool(request.get("slm_wrap", True)),
             macropixel=request.get("slm_macropixel", None),
+            repeats=int(request.get("slm_repeats", 1)),
         )
     else:  # both
         command_info["dmd"] = _timing_project_dmd(dmd, request.get("dmd_after"))
@@ -523,6 +593,7 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
             vmax=float(request.get("slm_vmax", 2 * np.pi)),
             wrap=bool(request.get("slm_wrap", True)),
             macropixel=request.get("slm_macropixel", None),
+            repeats=int(request.get("slm_repeats", 1)),
         )
     command_end = time.perf_counter()
 
@@ -659,6 +730,29 @@ def main():
                         out["verify"] = slm.verify_last_write()
                         out["window"] = slm.window_health()
                     self._send(out)
+
+                elif self.path == "/slm_lut":
+                    # Swap the phase LUT at runtime. The LUT is what turns a grey
+                    # level into a drive voltage, so a bad one leaves the SLM
+                    # accepting every pattern while barely modulating the light.
+                    # A/B-ing two LUTs against the camera is the only way to tell.
+                    out = slm.load_lut(req["lut"]) if req.get("lut") else slm.status()
+                    self._send(out)
+
+                elif self.path == "/exposure":
+                    # Set camera exposure directly. "slm_frames": N sets it to N
+                    # whole SLM frame periods, which is what makes SLM measurements
+                    # immune to liquid-crystal flicker.
+                    if req.get("slm_frames") is not None:
+                        us = float(req["slm_frames"]) * SLM_FRAME_US
+                    else:
+                        us = float(req["us"])
+                    took = set_exposure_us(camera, us)
+                    now = get_exposure_us(camera)
+                    self._send({"ok": bool(took), "requested_us": us,
+                                "exposure_us": now,
+                                "slm_frames": now / SLM_FRAME_US,
+                                "slm_frame_us": SLM_FRAME_US})
 
                 elif self.path == "/laser":
                     if "power_mw" in req:

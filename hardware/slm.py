@@ -924,11 +924,16 @@ class SlmMeadowlark(Device):
         if self._lib is not None and self.state is not DeviceState.DISCONNECTED:
             try:
                 def _probe():
+                    # Coverglass bias and temperature are read-only here, but they
+                    # belong in status: an under-biased panel still accepts every
+                    # write and still reports healthy, it just barely modulates.
                     return {
                         "slm_found": int(self._lib.Get_SLMFound()),
                         "com_found": int(self._lib.Get_COMFound()),
                         "shape": [int(self._lib.Get_Height()), int(self._lib.Get_Width())],
                         "depth": int(self._lib.Get_Depth()),
+                        "coverglass_v": float(self._lib.Get_SLMVCom()),
+                        "temperature_c": float(self._lib.Get_SLMTemp()),
                     }
                 s.update(self._call(_probe, timeout=5.0))
             except Exception as exc:
