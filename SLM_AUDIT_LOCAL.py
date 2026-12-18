@@ -168,7 +168,11 @@ def main() -> int:
     best = max(grats, key=lambda r: r["frac"])
     ratio = best["frac"] / floor_frac if floor_frac > 0 else float("inf")
     fracs = [g["frac"] for g in grats]
-    dose = fracs[-1] > fracs[0] and max(fracs) > 3 * floor_frac
+    # A binary phase grating diffracts most at pi (grey 128) and not at all at 2*pi
+    # (grey 254 wraps to flat), so the 2*pi grating is a built-in negative control.
+    # The earlier rule here demanded grey 254 > grey 64, which is backwards.
+    by_grey = dict(zip(GREYS, fracs))
+    dose = by_grey[128] > by_grey[254] and max(fracs) > 3 * floor_frac
     passed = (best["frac"] > 3 * floor_frac and best["max_t"] > 2 * floor_t and dose)
 
     print()
@@ -179,7 +183,7 @@ def main() -> int:
     print(f"  best grating             : RMS {best['rms']:7.3f}  max|t| {best['max_t']:7.1f}  sig {100*best['frac']:.1f}%   ({best['label']})")
     print(f"  significant-pixel ratio  : {ratio:.2f}x the higher control")
     print(f"  dose-response over depth : " + " -> ".join(f"{100*g['frac']:.1f}%" for g in grats)
-          + ("   (rises with phase depth)" if dose else "   (no trend)"))
+          + ("   (pi beats 2*pi, as diffraction requires)" if dose else "   (pi does not beat 2*pi)"))
     print("-" * 78)
     print("  RESULT: THE SLM IS MODULATING THE LIGHT AT THIS CAMERA." if passed
           else "  RESULT: no grating-specific effect above the artifact floor.")

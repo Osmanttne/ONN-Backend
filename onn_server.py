@@ -9,6 +9,12 @@ It is THE single process that owns the laser/DMD/SLM/camera. Everything else
     GET  /status     -> per-device status + the config actually loaded
     POST /forward    {"X": [[..]] or [[[..]]], "keep_frames": bool}
                      -> {"Y": [...], "t_wall": [...]}
+                     X may instead be sent packed, which is ~20x smaller and
+                     needs no JSON number parsing:
+                       {"X_b64": <base64 of raw bytes>, "X_shape": [..],
+                        "X_dtype": "uint8", "X_zlib": true}
+                     Add "binary_frames": true to get kept frames back the same
+                     way, under "frames_packed".
     GET  /frame      -> one camera frame
     POST /laser      {"power_mw": 12.0} and/or {"emission": true/false}
     POST /slm        {"phase": [[..]], "vmin":?, "vmax":?, "wrap":?} | {"blank": true}
@@ -29,12 +35,14 @@ others from being released.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import sys
 import time
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -46,6 +54,24 @@ from onn.tensor_bitmap import to_slm_phase
 PORT = 8765
 PROFILE_PATH = "config/onn_nico.yaml"
 TOKEN = os.environ.get("ONN_TOKEN")            # None = auth disabled
+
+# Camera frame-rate pin. None = run as fast as the exposure allows. Once set via
+# POST /exposure {"fps": N}, every later exposure change respects it, so a
+# calibration step cannot silently move the camera out of the regime the SLM
+# gate validated. {"fps": 0} clears it.
+_FPS_PIN = None
+
+# Every new SLM pattern is sent this many times in quick succession. Liquid
+# crystal resettles far more reliably that way - a single write can leave the
+# panel only partly switched, which is invisible to every software check.
+SLM_WRITE_REPEATS = 7
+
+# Optional image drop for live run reports. Disabled unless ONN_UPLOAD_KEY is set;
+# every upload must carry the same value in X-Upload-Key. Only .png files, only
+# into UPLOAD_DIR, name reduced to a safe basename, size capped.
+UPLOAD_KEY = os.environ.get("ONN_UPLOAD_KEY")
+UPLOAD_DIR = os.path.join("outcomes", "v1_live")
+UPLOAD_MAX_BYTES = 8 * 1024 * 1024
 
 # The SLM refreshes at ~31 Hz (32.3 ms). Liquid crystal does not hold phase
 # steady inside a frame, so an exposure much shorter than one SLM period
@@ -162,16 +188,22 @@ def set_exposure_us(camera, us):
     if cam is None:
         return False
 
+    # The frame rate has to track the exposure in BOTH directions: down so a long
+    # exposure fits inside one frame period, and back up once it no longer needs
+    # to. Only lowering it leaves the camera pinned slow for the rest of the
+    # session - one 83 ms calibration exposure dropped this camera from 43 fps to
+    # 12 and it stayed there through every later measurement.
     try:
-        if us > float(cam.ExposureTime.GetMax()):
-            _unlock_frame_rate(cam)
-            needed_fps = 1e6 / (us * 1.05)
-            try:
-                lo = float(cam.AcquisitionFrameRate.GetMin())
-                hi = float(cam.AcquisitionFrameRate.GetMax())
-                cam.AcquisitionFrameRate.SetValue(min(hi, max(lo, needed_fps)))
-            except Exception:
-                pass
+        _unlock_frame_rate(cam)
+        needed_fps = 1e6 / (us * 1.05)
+        if _FPS_PIN is not None:
+            needed_fps = min(needed_fps, _FPS_PIN)
+        try:
+            lo = float(cam.AcquisitionFrameRate.GetMin())
+            hi = float(cam.AcquisitionFrameRate.GetMax())
+            cam.AcquisitionFrameRate.SetValue(min(hi, max(lo, needed_fps)))
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -184,6 +216,75 @@ def set_exposure_us(camera, us):
             return True
         except Exception:
             return False
+
+
+def set_frame_rate(camera, fps):
+    """Pin the camera frame rate without touching exposure. Returns the fps set.
+
+    set_exposure_us always runs the camera as fast as the exposure allows. That
+    is right for throughput, but the SLM measurement turned out to depend on it:
+    the grating lock-in passed with the camera held at 12 fps and failed at the
+    43 fps it defaults to. This lets the frame rate be set as an experimental
+    variable instead of being a side effect of whatever exposure ran last.
+    """
+    global _FPS_PIN
+    cam = getattr(camera, "_cam", None)
+    if cam is None:
+        return None
+    _unlock_frame_rate(cam)
+    lo = float(cam.AcquisitionFrameRate.GetMin())
+    hi = float(cam.AcquisitionFrameRate.GetMax())
+    if float(fps) <= 0:
+        _FPS_PIN = None
+        cam.AcquisitionFrameRate.SetValue(hi)
+    else:
+        _FPS_PIN = float(fps)
+        cam.AcquisitionFrameRate.SetValue(min(hi, max(lo, float(fps))))
+    return float(cam.AcquisitionFrameRate.GetValue())
+
+
+def get_frame_rate(camera):
+    cam = getattr(camera, "_cam", None)
+    try:
+        return float(cam.AcquisitionFrameRate.GetValue())
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------ array transport
+def decode_array(req, key):
+    """Read an array sent either as nested JSON lists or as raw bytes in base64.
+
+    JSON spends ~20 bytes per number, so a 1080x1920 input plane arrives as tens
+    of MB of text that both ends must serialise and parse. That, not the optics,
+    was the cost of a forward: 24 s per sample, of which the camera was 0.3 s.
+    The base64 form carries the same array at its natural width and needs no
+    number parsing at all. The list form still works, so older clients are
+    unaffected.
+    """
+    b64 = req.get(key + "_b64")
+    if b64 is None:
+        return np.asarray(req[key])
+    raw = base64.b64decode(b64)
+    if req.get(key + "_zlib"):
+        # The DMD plane is a binary mirror map, so it compresses by more than an
+        # order of magnitude. That matters because the link to the cluster is a
+        # Cloudflare quick tunnel, where bytes on the wire - not CPU - is what
+        # a forward actually costs.
+        raw = zlib.decompress(raw)
+    a = np.frombuffer(raw, dtype=np.dtype(str(req.get(key + "_dtype", "uint8"))))
+    shape = tuple(int(v) for v in req.get(key + "_shape", ()) or ())
+    return a.reshape(shape) if shape else a
+
+
+def encode_array(a, compress=True):
+    """Inverse of decode_array. Only used when the client asks for it."""
+    a = np.ascontiguousarray(a)
+    raw = a.tobytes()
+    if compress:
+        raw = zlib.compress(raw, 1)
+    return {"b64": base64.b64encode(raw).decode("ascii"), "zlib": bool(compress),
+            "shape": list(a.shape), "dtype": a.dtype.str}
 
 
 # ------------------------------------------------------------ measurements
@@ -440,8 +541,11 @@ def calibrate(onn, dmd, camera, profile, target_peak=200.0, n=20, warmup=6,
 TIMING_BURST_VERSION = 1
 
 
+_LAST_TIMING_SLM_IMAGE = None
+
+
 def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
-                      wrap=True, macropixel=None, tile="auto", repeats=1):
+                      wrap=True, macropixel=None, tile="auto", repeats=1, resettle="rapid"):
     """Write one numerical phase mask without involving the HTTP handler.
 
     repeats>1 re-sends the same image back to back. Liquid crystal settles
@@ -457,14 +561,28 @@ def _timing_write_slm(slm, phase, *, vmin=0.0, vmax=2 * np.pi,
         kw["macropixel"] = macropixel
     H, W = slm.resolution[1], slm.resolution[0]
     image = to_slm_phase(w, (H, W), **kw)
+    global _LAST_TIMING_SLM_IMAGE
     n = max(1, int(repeats))
-    for _ in range(n):
-        slm.write(image)
+    mode = str(resettle or "rapid").lower()
+    prev = _LAST_TIMING_SLM_IMAGE if _LAST_TIMING_SLM_IMAGE is not None else np.zeros_like(image)
+    if mode == "none":
+        rep = slm.write(image, repeats=1)
+    elif mode == "paced":             # one write per panel refresh
+        rep = slm.write_sequence([image] * n, interval_s=SLM_FRAME_US / 1e6)
+    elif mode == "toggle":            # switch old <-> new, landing on new: n writes
+        rep = slm.write_sequence([image if i % 2 == 0 else prev for i in range(n | 1)])
+    elif mode == "rapid":             # same frame n times, back to back
+        rep = slm.write(image, repeats=n)
+    else:
+        raise ValueError(f"unknown slm_resettle {resettle!r}")
+    _LAST_TIMING_SLM_IMAGE = image
     return {
         "input_shape": list(w.shape),
         "phase_min": int(image.min()),
         "phase_max": int(image.max()),
         "repeats": n,
+        "resettle": mode,
+        "write_seconds": rep.get("write_seconds"),
     }
 
 
@@ -534,7 +652,8 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
         vmax=float(request.get("slm_vmax", 2 * np.pi)),
         wrap=bool(request.get("slm_wrap", True)),
         macropixel=request.get("slm_macropixel", None),
-        repeats=int(request.get("slm_repeats", 1)),
+        repeats=int(request.get("slm_repeats", SLM_WRITE_REPEATS)),
+        resettle=request.get("slm_resettle", "rapid"),
     )
     baseline_wait_s = max(0.0, float(request.get("baseline_wait_s", 0.0)))
     if baseline_wait_s:
@@ -582,7 +701,8 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
             vmax=float(request.get("slm_vmax", 2 * np.pi)),
             wrap=bool(request.get("slm_wrap", True)),
             macropixel=request.get("slm_macropixel", None),
-            repeats=int(request.get("slm_repeats", 1)),
+            repeats=int(request.get("slm_repeats", SLM_WRITE_REPEATS)),
+            resettle=request.get("slm_resettle", "rapid"),
         )
     else:  # both
         command_info["dmd"] = _timing_project_dmd(dmd, request.get("dmd_after"))
@@ -593,7 +713,8 @@ def continuous_timing_burst(onn, laser, dmd, slm, camera, request):
             vmax=float(request.get("slm_vmax", 2 * np.pi)),
             wrap=bool(request.get("slm_wrap", True)),
             macropixel=request.get("slm_macropixel", None),
-            repeats=int(request.get("slm_repeats", 1)),
+            repeats=int(request.get("slm_repeats", SLM_WRITE_REPEATS)),
+            resettle=request.get("slm_resettle", "rapid"),
         )
     command_end = time.perf_counter()
 
@@ -701,12 +822,18 @@ def main():
                 req = json.loads(self.rfile.read(n_bytes) or b"{}")
 
                 if self.path == "/forward":
-                    X = np.asarray(req["X"])
+                    X = decode_array(req, "X")
                     r = onn.forward(X, keep_frames=bool(req.get("keep_frames", False)),
                                     progress=False)
                     out = {"Y": r.Y.tolist(), "t_wall": r.t_wall.tolist()}
                     if r.frames is not None:
-                        out["frames"] = r.frames.tolist()
+                        # Camera frames are the one big thing going back. Only
+                        # send them packed when the client says it understands
+                        # the packed form.
+                        if bool(req.get("binary_frames", False)):
+                            out["frames_packed"] = encode_array(r.frames)
+                        else:
+                            out["frames"] = r.frames.tolist()
                     self._send(out)
 
                 elif self.path == "/slm":
@@ -714,8 +841,9 @@ def main():
                     # frame that was sent. The SDK's return codes cannot tell you
                     # whether a pattern physically reached the panel; this can.
                     verify = bool(req.get("verify", False))
+                    repeats = max(1, int(req.get("repeats", SLM_WRITE_REPEATS)))
                     if req.get("blank"):
-                        slm.blank()
+                        rep = slm.blank(repeats=repeats)
                         out = {"ok": True, "blank": True}
                     else:
                         w = np.asarray(req["phase"], dtype=np.float64)
@@ -723,13 +851,32 @@ def main():
                               if req.get(k) is not None}
                         H, W = slm.resolution[1], slm.resolution[0]
                         img = to_slm_phase(w, (H, W), **kw)
-                        slm.write(img)
+                        rep = slm.write(img, repeats=repeats)
                         out = {"ok": True, "input_shape": list(w.shape),
                                "phase_min": int(img.min()), "phase_max": int(img.max())}
+                    out["repeats"] = rep.get("repeats")
+                    out["write_seconds"] = rep.get("write_seconds")
                     if verify:
                         out["verify"] = slm.verify_last_write()
                         out["window"] = slm.window_health()
                     self._send(out)
+
+                elif self.path == "/upload":
+                    if not UPLOAD_KEY or self.headers.get("X-Upload-Key") != UPLOAD_KEY:
+                        self._send({"error": "uploads disabled or bad key"}, 403)
+                        return
+                    name = os.path.basename(str(req.get("name", "")))
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}\.png", name):
+                        self._send({"error": "name must be a plain .png filename"}, 400)
+                        return
+                    blob = base64.b64decode(req.get("b64", ""), validate=True)
+                    if not blob.startswith(b"\x89PNG") or len(blob) > UPLOAD_MAX_BYTES:
+                        self._send({"error": "not a PNG, or too large"}, 400)
+                        return
+                    os.makedirs(UPLOAD_DIR, exist_ok=True)
+                    with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
+                        f.write(blob)
+                    self._send({"ok": True, "saved": name, "bytes": len(blob)})
 
                 elif self.path == "/slm_lut":
                     # Swap the phase LUT at runtime. The LUT is what turns a grey
@@ -748,9 +895,15 @@ def main():
                     else:
                         us = float(req["us"])
                     took = set_exposure_us(camera, us)
+                    # Optional: pin the frame rate too. Applied after the
+                    # exposure because set_exposure_us resets it to the maximum.
+                    if req.get("fps") is not None:
+                        set_frame_rate(camera, float(req["fps"]))
                     now = get_exposure_us(camera)
                     self._send({"ok": bool(took), "requested_us": us,
                                 "exposure_us": now,
+                                "fps": get_frame_rate(camera),
+                                "fps_pin": _FPS_PIN,
                                 "slm_frames": now / SLM_FRAME_US,
                                 "slm_frame_us": SLM_FRAME_US})
 

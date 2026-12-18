@@ -672,17 +672,33 @@ class SlmMeadowlark(Device):
 
         return np.ascontiguousarray(arr)
 
-    def write(self, phase: np.ndarray, *, apply_wfc: bool = True, settle: bool = False) -> dict:
-        """Write a native 8-bit (1152,1920) grayscale image on the SDK thread."""
+    def write(self, phase: np.ndarray, *, apply_wfc: bool = True, settle: bool = False,
+              repeats: int = 1) -> dict:
+        """Write a native 8-bit (1152,1920) grayscale image on the SDK thread.
+
+        repeats>1 sends the same frame that many times back to back. Liquid
+        crystal resettles far more reliably when a new pattern is sent several
+        times in quick succession, so the writes happen inside one SDK-thread
+        call with no Python work between them. Calling write() in a loop does
+        not do this: every call re-prepares the frame and builds a report
+        (np.unique alone is ~57 ms), which spaces the writes out.
+        """
         self._require_ready()
         frame = self._prepare_gray_frame(phase, apply_wfc=apply_wfc)
+        n = max(1, int(repeats))
 
         def _do():
             ptr = frame.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
-            return int(self._lib.Write_image(ptr, 1))
+            t0 = time.perf_counter()
+            st = 0
+            for _ in range(n):
+                st = int(self._lib.Write_image(ptr, 1))
+                if st < 0:
+                    break
+            return st, time.perf_counter() - t0
 
         with self._write_lock:
-            status = self._call(_do)
+            status, write_s = self._call(_do)
             # Bench-verified: this DLL build returns 0 from Write_image while the
             # panel updates correctly. Do not treat 0 as failure — use
             # verify_last_write() for real confirmation.
@@ -694,6 +710,8 @@ class SlmMeadowlark(Device):
 
         report = {
             "native_status": status,
+            "repeats": n,
+            "write_seconds": write_s,
             "mode": "gray8",
             "shape": [int(v) for v in frame.shape],
             "dtype": str(frame.dtype),
@@ -705,6 +723,39 @@ class SlmMeadowlark(Device):
         }
         self._last_write_report = report
         return report
+
+    def write_sequence(self, frames, *, interval_s: float = 0.0, apply_wfc: bool = True) -> dict:
+        """Send several frames in one SDK-thread call; the last one stays on the panel.
+
+        For resettling experiments: the same frame paced one per refresh, or a
+        target alternated with the previous pattern so the panel is switched
+        several times before landing. interval_s sleeps on the SDK thread
+        between writes (a few hundred ms at most, far below the hang threshold).
+        """
+        self._require_ready()
+        prepared = [self._prepare_gray_frame(f, apply_wfc=apply_wfc) for f in frames]
+        if not prepared:
+            raise ValueError("write_sequence needs at least one frame")
+
+        def _do():
+            t0 = time.perf_counter()
+            st = 0
+            for i, fr in enumerate(prepared):
+                if i and interval_s > 0:
+                    time.sleep(interval_s)
+                ptr = fr.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
+                st = int(self._lib.Write_image(ptr, 1))
+                if st < 0:
+                    break
+            return st, time.perf_counter() - t0
+
+        with self._write_lock:
+            status, write_s = self._call(_do)
+            if status < 0:
+                raise RuntimeError(f"Write_image(sequence) returned {status}")
+            self._last_frame = prepared[-1]
+        return {"native_status": status, "frames": len(prepared),
+                "interval_s": float(interval_s), "write_seconds": write_s}
 
     def write_rgb_replicated(self, phase: np.ndarray, *, apply_wfc: bool = True,
                              settle: bool = False) -> dict:
@@ -751,11 +802,12 @@ class SlmMeadowlark(Device):
         self._last_write_report = report
         return report
 
-    def blank(self):
+    def blank(self, repeats: int = 1):
         return self.write(
             np.zeros((self.resolution[1], self.resolution[0]), dtype=np.uint8),
             apply_wfc=True,
             settle=False,
+            repeats=repeats,
         )
 
     # ------------------------------------------------------------------
@@ -791,7 +843,8 @@ class SlmMeadowlark(Device):
         arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
         return np.ascontiguousarray(arr[..., self.channel])
 
-    def verify_last_write(self, timeout_s: float = 1.5, poll_s: float = 0.05) -> dict:
+    def verify_last_write(self, timeout_s: float = 1.5, poll_s: float = 0.05,
+                          border: int = 16) -> dict:
         """Compare the SLM monitor against the frame last handed to Write_image.
 
         This is the check that the return codes cannot give you. A mismatch
@@ -805,6 +858,14 @@ class SlmMeadowlark(Device):
         failure that is not real. Polling returns as soon as the panel agrees,
         so a healthy write costs one poll interval, while a genuinely stuck
         panel never matches and still fails — after timeout_s.
+
+        The verdict is taken on the panel minus an outer `border` of pixels,
+        which is reported separately. A maximized window on the neighbouring
+        monitor overhangs 8 px onto this one, and its composited edge can be
+        drawn over the SLM window's first few columns even though the SLM
+        window is topmost. That strip is outside the illuminated aperture, so
+        it must not fail the check - but a stuck window, a Ghost frame or a
+        covered region still fails the interior.
         """
         out: dict[str, Any] = {"checked": False}
         target = self._last_frame
@@ -826,7 +887,9 @@ class SlmMeadowlark(Device):
                             "readback_shape": list(shown.shape),
                             "written_shape": list(target.shape)})
                 return out
-            diff = np.abs(shown.astype(np.int16) - target.astype(np.int16))
+            full = np.abs(shown.astype(np.int16) - target.astype(np.int16))
+            b = max(0, min(int(border), min(full.shape) // 4))
+            diff = full[b:full.shape[0] - b, b:full.shape[1] - b] if b else full
             match = float((diff == 0).mean())
             max_diff = int(diff.max())
             # Exact equality is the norm here; allow a hair for capture timing.
@@ -839,6 +902,10 @@ class SlmMeadowlark(Device):
             "checked": True,
             "match_fraction": match,
             "max_abs_diff": max_diff,
+            "border_px": b,
+            "border_mismatch_px": int((full != 0).sum() - (diff != 0).sum()),
+            "full_frame_match_fraction": float((full == 0).mean()),
+            "full_frame_max_abs_diff": int(full.max()),
             "mean_abs_diff": float(diff.mean()),
             "readback_mean": float(shown.mean()),
             "written_mean": float(target.mean()),

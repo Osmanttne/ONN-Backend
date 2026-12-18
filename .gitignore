@@ -1,0 +1,25 @@
+# Secrets: never commit
+config/.onn_token
+.upload_key
+.env
+
+# Vendor SDK material (Meadowlark, all rights reserved; repo is public)
+Blink_C_wrapper_installed.h
+slm_fix_inputs.zip
+slm_driver_debug_bundle.zip
+
+# Run data and captures (CLAUDE.md rule 5)
+data/
+
+# Python build output
+__pycache__/
+*.pyc
+
+# Notebook and OS junk
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# Runtime logs
+*.log
+*.err

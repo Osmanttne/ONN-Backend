@@ -5,7 +5,7 @@
 # ============================================================
 
 laser:
-  port: COM3              # "Coherent OBIS Device (COM3)" — verified by check_bench
+  port: COM7          # "Coherent OBIS Device (COM3)" — verified by check_bench
   baudrate: 9600
   default_power_mw: 10.0      # applied automatically on connect
   max_power_mw: 30.0          # TODO: software safety cap (head allows 82.5)
@@ -20,7 +20,7 @@ dmd:
   picture_time_us: 100000     # onboard frame period when running sequences
 
 slm:
-  lut_file: "C:/Program Files/Meadowlark Optics/Blink 1920 HDMI/LUT Files/slm5602_estimated_660nm_from_slm5838_635nm_HDMI.LUT"
+  lut_file: 'C:\Program Files\Meadowlark Optics\Blink 1920 HDMI\LUT Files\slm5602_660nm_20260812_212207.lut'
   wfc_file: "C:/Program Files/Meadowlark Optics/Blink 1920 HDMI/WFC Files/black.bmp"                      # .bmp confirmed
   resolution: [1920, 1152]
   bit_depth: 8
@@ -38,10 +38,10 @@ camera:
   acquisition_frame_rate_hz: 43.01
   exposure_auto: "Off"             # backend fixes exposure for reproducible Y
   exposure_mode: Timed
-  exposure_time_us: 726.3   # set by /calibrate 2026-07-24 13:48
+  exposure_time_us: 100.0   # set by /calibrate 2026-07-24 13:48
   gain_auto: "Off"
   gain_db: 0.0
-  gamma: 1.25
+  gamma: 1.0
   black_level_pct: 5.86
   pixel_format: Mono8
   device_link_throughput_limit: 381152000

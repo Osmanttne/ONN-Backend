@@ -1,7 +1,16 @@
 """FLIR Grasshopper3 GS3-U3-89S6M driver via the Spinnaker SDK (PySpin).
 
-Design point from the requirements: the user never hand-tunes nodes —
-apply_preset() pushes the whole known-good parameter set in one call.
+Low-latency revision:
+- defaults the Spinnaker stream to NewestOnly
+- defaults the host stream buffer count to 3
+- exposes the active stream mode/count in status()
+
+These settings are applied after camera Init() and before BeginAcquisition().
+They can be overridden in config/onn_nico.yaml under camera:
+
+    stream_buffer_handling_mode: NewestOnly
+    stream_buffer_count: 3
+
 """
 from __future__ import annotations
 
@@ -32,6 +41,7 @@ class CameraFLIR(Device):
         self._system = None
         self._cam = None
         self._acquiring = False
+        self._stream_config = {}
 
     # -- lifecycle -----------------------------------------------------
     def connect(self):
@@ -45,8 +55,23 @@ class CameraFLIR(Device):
         self._cam.Init()
         model = self._cam.TLDevice.DeviceModelName.GetValue()
         log.info("connected to %s", model)
+
         if self.preset:
             self.apply_preset(self.preset)
+
+        # Configure transport-layer buffers before acquisition starts.
+        self._stream_config = self.configure_low_latency_stream(
+            handling_mode=str(
+                self.preset.get("stream_buffer_handling_mode", "NewestOnly")
+            ),
+            buffer_count=int(self.preset.get("stream_buffer_count", 3)),
+        )
+        print(
+            "        camera stream — "
+            f"mode={self._stream_config.get('handling_mode')}, "
+            f"buffers={self._stream_config.get('buffer_count_result')}"
+        )
+
         self.state = DeviceState.READY
         return self
 
@@ -63,7 +88,116 @@ class CameraFLIR(Device):
             self._system = None
         self.state = DeviceState.DISCONNECTED
 
-    # -- the efficiency feature -------------------------------------------
+    # -- stream configuration -----------------------------------------
+    def configure_low_latency_stream(
+        self,
+        *,
+        handling_mode: str = "NewestOnly",
+        buffer_count: int = 3,
+    ) -> dict:
+        """Configure Spinnaker's host-side stream for low-latency reads.
+
+        Must be called while acquisition is stopped. If acquisition is already
+        active, it is stopped, the nodes are changed, and acquisition is resumed.
+        """
+        if self._cam is None:
+            raise RuntimeError("camera is not connected")
+
+        was_acquiring = self._acquiring
+        if was_acquiring:
+            self.stop()
+
+        report = {
+            "requested_handling_mode": str(handling_mode),
+            "requested_buffer_count": int(buffer_count),
+            "handling_mode": None,
+            "buffer_count_mode": None,
+            "buffer_count_manual": None,
+            "buffer_count_result": None,
+            "applied": [],
+            "skipped": [],
+        }
+
+        try:
+            stream_map = self._cam.GetTLStreamNodeMap()
+
+            # 1) Latest completed frame only: avoids walking an old-frame queue.
+            try:
+                node = PySpin.CEnumerationPtr(
+                    stream_map.GetNode("StreamBufferHandlingMode")
+                )
+                if not PySpin.IsReadable(node) or not PySpin.IsWritable(node):
+                    raise RuntimeError("StreamBufferHandlingMode is not writable")
+                entry = node.GetEntryByName(str(handling_mode))
+                if not PySpin.IsReadable(entry):
+                    raise RuntimeError(
+                        f"stream mode {handling_mode!r} is unavailable"
+                    )
+                node.SetIntValue(entry.GetValue())
+                current = node.GetCurrentEntry()
+                report["handling_mode"] = (
+                    str(current.GetSymbolic()) if PySpin.IsReadable(current) else str(handling_mode)
+                )
+                report["applied"].append("StreamBufferHandlingMode")
+            except Exception as exc:
+                report["skipped"].append(
+                    f"StreamBufferHandlingMode ({type(exc).__name__}: {exc})"
+                )
+
+            # 2) Manual buffer count. Three is a conservative low-latency value
+            # for NewestOnly on USB3 while retaining enough buffers for streaming.
+            try:
+                mode_node = PySpin.CEnumerationPtr(
+                    stream_map.GetNode("StreamBufferCountMode")
+                )
+                if PySpin.IsReadable(mode_node) and PySpin.IsWritable(mode_node):
+                    manual = mode_node.GetEntryByName("Manual")
+                    if PySpin.IsReadable(manual):
+                        mode_node.SetIntValue(manual.GetValue())
+                        current = mode_node.GetCurrentEntry()
+                        report["buffer_count_mode"] = (
+                            str(current.GetSymbolic())
+                            if PySpin.IsReadable(current)
+                            else "Manual"
+                        )
+                        report["applied"].append("StreamBufferCountMode")
+
+                count_node = PySpin.CIntegerPtr(
+                    stream_map.GetNode("StreamBufferCountManual")
+                )
+                if not PySpin.IsReadable(count_node) or not PySpin.IsWritable(count_node):
+                    raise RuntimeError("StreamBufferCountManual is not writable")
+                requested = int(buffer_count)
+                value = max(int(count_node.GetMin()), min(requested, int(count_node.GetMax())))
+                count_node.SetValue(value)
+                report["buffer_count_manual"] = int(count_node.GetValue())
+                report["applied"].append("StreamBufferCountManual")
+            except Exception as exc:
+                report["skipped"].append(
+                    f"StreamBufferCountManual ({type(exc).__name__}: {exc})"
+                )
+
+            try:
+                result_node = PySpin.CIntegerPtr(
+                    stream_map.GetNode("StreamBufferCountResult")
+                )
+                if PySpin.IsReadable(result_node):
+                    report["buffer_count_result"] = int(result_node.GetValue())
+            except Exception:
+                pass
+
+            # Some cameras calculate StreamBufferCountResult only when acquisition
+            # starts, so fall back to the manual value for the startup print/status.
+            if report["buffer_count_result"] is None:
+                report["buffer_count_result"] = report["buffer_count_manual"]
+
+        finally:
+            if was_acquiring:
+                self.start()
+
+        return report
+
+    # -- the efficiency feature ---------------------------------------
     def apply_preset(self, preset: dict):
         """Push the full parameter set from the profile in one shot.
 
@@ -117,7 +251,7 @@ class CameraFLIR(Device):
         if skipped:
             print(f"        camera preset note — skipped: {', '.join(skipped)}")
 
-    # -- acquisition ---------------------------------------------------------
+    # -- acquisition ---------------------------------------------------
     def start(self):
         if not self._acquiring:
             self._cam.BeginAcquisition()
@@ -131,7 +265,11 @@ class CameraFLIR(Device):
             self.state = DeviceState.READY
 
     def grab(self, timeout_ms: int = 2000) -> np.ndarray:
-        """Return one frame as a numpy array (starts acquisition if needed)."""
+        """Return the latest available frame as a numpy array.
+
+        With StreamBufferHandlingMode=NewestOnly, GetNextImage() returns the
+        newest completed host buffer instead of walking the oldest-frame queue.
+        """
         self._require_ready()
         self.start()
         img = self._cam.GetNextImage(timeout_ms)
@@ -149,13 +287,18 @@ class CameraFLIR(Device):
         return np.mean(frames, axis=0)
 
     def status(self) -> dict:
-        """Best-effort: GenICam nodes can become unreadable mid-acquisition;
-        a status probe must never take the server down over that."""
-        s = {"state": self.state.value, "acquiring": self._acquiring}
+        """Best-effort status including active stream-buffer configuration."""
+        s = {
+            "state": self.state.value,
+            "acquiring": self._acquiring,
+            "stream": dict(self._stream_config),
+        }
         if self._cam:
-            for key, read in (("model", lambda: self._cam.TLDevice.DeviceModelName.GetValue()),
-                              ("fps", lambda: float(self._cam.AcquisitionFrameRate.GetValue())),
-                              ("exposure_us", lambda: float(self._cam.ExposureTime.GetValue()))):
+            for key, read in (
+                ("model", lambda: self._cam.TLDevice.DeviceModelName.GetValue()),
+                ("fps", lambda: float(self._cam.AcquisitionFrameRate.GetValue())),
+                ("exposure_us", lambda: float(self._cam.ExposureTime.GetValue())),
+            ):
                 try:
                     s[key] = read()
                 except Exception:
