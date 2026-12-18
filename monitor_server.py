@@ -2,19 +2,17 @@
 
 This is DELIBERATELY separate from onn_server.py: it owns only a plain webcam
 (the one watching the hardware from the corner of the box), touches none of the
-optical devices, and runs behind its OWN cloudflare tunnel. Ray can watch the
-bench from anywhere without any connection to the experiment notebook — if the
-notebook, the ONN server, or the whole optical stack is down, this still works.
+optical devices, and runs as its OWN process on its own port. The bench can be
+watched without any connection to the experiment notebook — if the notebook,
+the ONN server, or the whole optical stack is down, this still works.
 
     py monitor_server.py                 # first camera, port 8080
     py monitor_server.py --camera 1      # pick a specific webcam index
     py monitor_server.py --port 9000 --fps 15 --quality 70
 
-Then open http://localhost:8080 locally, or run the companion tunnel:
-
-    cloudflared tunnel --url http://127.0.0.1:8080
-
-and open the printed URL from anywhere. The page shows the live feed; the raw
+Then open http://localhost:8080 locally, or http://10.0.0.1:8080 from the A100
+over the direct Ethernet link (needs a Windows Firewall rule allowing port 8080
+from 10.0.0.2). The page shows the live feed; the raw
 stream is at /stream (an <img src> target) and one-shot at /snapshot.
 
 Auth (optional): set MONITOR_TOKEN in the environment; the page then asks for
@@ -237,8 +235,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(feed, token))
     print(f"bench monitor on http://0.0.0.0:{args.port}  (camera {args.camera}, "
           f"{args.fps} fps, quality {args.quality})")
-    print(f"  open http://localhost:{args.port}  or tunnel with:")
-    print(f"  cloudflared tunnel --url http://127.0.0.1:{args.port}")
+    print(f"  open http://localhost:{args.port}  or, from the A100, http://10.0.0.1:{args.port}")
     if token:
         print("  auth: ON (MONITOR_TOKEN set)")
     try:

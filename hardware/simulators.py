@@ -139,15 +139,40 @@ class SimSlm(Device):
     def disconnect(self):
         self.state = DeviceState.DISCONNECTED
 
-    def write(self, phase):
+    def write(self, phase, *, apply_wfc=True, settle=False, repeats=1):
+        """Same signature and report shape as SlmMeadowlark.write."""
         self._require_ready()
         phase = np.asarray(phase)
         if phase.shape != (self.resolution[1], self.resolution[0]):
             raise ValueError(f"phase {phase.shape} != SLM {self.resolution[::-1]}")
         self.bench.slm_phase = phase.astype(np.uint8)
+        return {"native_status": 0, "repeats": max(1, int(repeats)), "write_seconds": 0.0,
+                "mode": "gray8", "shape": list(phase.shape), "dtype": "uint8",
+                "min": int(phase.min()), "max": int(phase.max()), "apply_wfc": bool(apply_wfc)}
 
-    def blank(self):
-        self.write(np.zeros((self.resolution[1], self.resolution[0]), dtype=np.uint8))
+    def write_sequence(self, frames, *, interval_s=0.0, apply_wfc=True):
+        frames = list(frames)
+        if not frames:
+            raise ValueError("write_sequence needs at least one frame")
+        for f in frames:
+            self.write(f, apply_wfc=apply_wfc)
+        return {"native_status": 0, "frames": len(frames),
+                "interval_s": float(interval_s), "write_seconds": 0.0}
+
+    def blank(self, repeats=1):
+        return self.write(np.zeros((self.resolution[1], self.resolution[0]), dtype=np.uint8),
+                          repeats=repeats)
+
+    def load_lut(self, lut_file=None):
+        if lut_file:
+            self.lut_file = lut_file
+        return self.status()
+
+    def verify_last_write(self, timeout_s=1.5, poll_s=0.05, border=16):
+        return {"ok": True, "sim": True}
+
+    def window_health(self):
+        return {"ok": True, "sim": True}
 
     def get_temperature_c(self):
         return 22.8 + 0.05 * np.random.randn()

@@ -20,6 +20,12 @@ from pathlib import Path
 import numpy as np
 
 URL = "http://127.0.0.1:8765"
+# bench_server.py requires the token; onn_server.py ignores it unless ONN_TOKEN is set.
+import os as _os
+from pathlib import Path as _Path
+_TOKEN_FILE = _Path(__file__).resolve().parent / "config" / ".onn_token"
+AUTH = {"X-ONN-Token": _os.environ.get("ONN_TOKEN") or
+        (_TOKEN_FILE.read_text().strip() if _TOKEN_FILE.exists() else "")}
 ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 24
 LASER_MW = 12.0
 WARMUP_S = 8.0
@@ -33,13 +39,13 @@ SIG_T = 5.0
 
 def post(path, payload, timeout=300):
     req = urllib.request.Request(URL + path, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+                                 headers={"Content-Type": "application/json", **AUTH}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
 
 def get(path, timeout=60):
-    with urllib.request.urlopen(URL + path, timeout=timeout) as r:
+    with urllib.request.urlopen(urllib.request.Request(URL + path, headers=AUTH), timeout=timeout) as r:
         return json.loads(r.read())
 
 
